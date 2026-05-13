@@ -1,4 +1,4 @@
-# Data-Driven MPC for Directional Acoustic Scattering Asymmetry (Willis-Style Setup)
+# Data Driven MPC for Directional Acoustic Scattering Asymmetry (Willis-Style Setup)
 
 This document summarizes the **Waves.jl** Willis-branch project for use in an academic report: **physical meaning**, **equations**, **algorithmic logic**, **parameters**, and **how each part maps to code**. It is written to align with a narrative about **breaking reciprocity in scattering** via **time-varying scatterer geometry**, **surrogate modeling**, and **Model Predictive Control (MPC)**.
 
