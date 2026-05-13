@@ -5,7 +5,8 @@ using CairoMakie
 include("improved_model.jl")
 include("plot.jl")
 
-Flux.CUDA.allowscalar(false)
+using CUDA  # CUDA is no longer exported from Flux
+CUDA.allowscalar(false)  # Use CUDA directly instead of Flux.CUDA
 
 main_path = "/scratch/cmpe299-fa22/tristan/data/actions=200_design_space=build_triple_ring_design_space_freq=1000.0"
 data_path = joinpath(main_path, "episodes")

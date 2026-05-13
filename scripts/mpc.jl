@@ -34,7 +34,7 @@ function Waves.build_tspan(ti::Float32, dt::Float32, steps::Int, horizon::Int)
 end
 
 function Waves.build_tspan(ti::Float32, dt::Float32, steps::Int, horizon::Int, shots::Int)
-    tspan = build_tspan(time(env), dt, steps, horizon)
+    tspan = build_tspan(ti, dt, steps, horizon)
     return fill(tspan, shots)
 end
 
@@ -78,204 +78,267 @@ function (mpc::RandomShooting)(env::WaveEnv)
     return a[idx][1]
 end
 
-Flux.device!(1)
-main_path = "/scratch/cmpe299-fa22/tristan/data/actions=200_design_space=build_triple_ring_design_space_freq=1000.0"
+include("willis.jl")
 
-# pml_model_path = joinpath(main_path, "models/RERUN/horizon=20_nfreq=200_pml=10000.0_lr=0.0001_batchsize=32/epoch_90/model.bson")
-pml_model_path = joinpath(main_path, "models/SinWaveEmbedderV11/horizon=20_nfreq=200_pml=10000.0_lr=0.0001_batchsize=32/epoch_90/model.bson")
-no_pml_model_path = joinpath(main_path, "models/SinWaveEmbedderV11/horizon=20_nfreq=200_pml=0.0_lr=0.0001_batchsize=32/epoch_90/model.bson")
+"""Penalty for scatterer overlap: sum of (min_dist - dist)^2 for close pairs."""
+function overlap_penalty(cyls::Cylinders)
+    pos = cpu(cyls.pos)
+    r = cpu(cyls.r)
+    n = size(pos, 1)
+    penalty = 0.0f0
+    for i in 1:(n - 1), j in (i + 1):n
+        dx = pos[i, 1] - pos[j, 1]
+        dy = pos[i, 2] - pos[j, 2]
+        dist = sqrt(dx^2 + dy^2)
+        min_dist = r[i] + r[j]
+        if dist < min_dist
+            penalty += (min_dist - dist)^2
+        end
+    end
+    return penalty
+end
+
+overlap_penalty(design::AdjustablePositionScatterers) = overlap_penalty(design.cylinders)
+overlap_penalty(design::AdjustableRadiiScatterers) = overlap_penalty(design.cylinders)
+
+function (mpc::RandomShooting)(env::WillisEnv)
+    s = gpu(fill(state(env), mpc.shots))
+    a = gpu(build_action_sequence(mpc.policy, env, mpc.horizon, mpc.shots))
+    t = gpu(build_tspan(time(env), env.dt, env.integration_steps, mpc.horizon, mpc.shots))
+
+    # Smaller batches reduce peak VRAM usage during shot evaluation.
+    batch_size = parse(Int, get(ENV, "WAVES_MPC_BATCH_SIZE", "16"))
+    n_batches = div(mpc.shots, batch_size)
+    remaining = mpc.shots % batch_size
+    pred_signals = []
+
+    for i in 1:n_batches
+        start_idx = (i - 1) * batch_size + 1
+        end_idx = i * batch_size
+        push!(pred_signals, mpc.model(s[start_idx:end_idx], a[start_idx:end_idx], t[start_idx:end_idx]))
+    end
+    if remaining > 0
+        start_idx = n_batches * batch_size + 1
+        push!(pred_signals, mpc.model(s[start_idx:end], a[start_idx:end], t[start_idx:end]))
+    end
+
+    pred_signal = cat(pred_signals...; dims = 3)  # (time, channels, shots)
+    size(pred_signal, 2) == 2 || error("Willis MPC expects 2 channels (left/right), got size=$(size(pred_signal))")
+
+    # Explicit asymmetry objective:
+    # maximize temporal L-R separation for each shot.
+    left = pred_signal[:, 1, :]
+    right = pred_signal[:, 2, :]
+    pred_asym = left .- right
+    asym_mode = lowercase(get(ENV, "WAVES_MPC_ASYM_MODE", "report"))
+    ϵ = 1.0f-8
+    asym_score = if asym_mode == "signed"
+        # Signed asymmetry (could cancel over time if sign flips).
+        vec(sum(pred_asym, dims = 1))
+    elseif asym_mode == "squared"
+        # Strongly rewards large asymmetry peaks.
+        vec(sum(pred_asym .^ 2, dims = 1))
+    elseif asym_mode == "hybrid"
+        # Reward sustained separation and large peaks.
+        asym_abs = abs.(pred_asym)
+        temporal = vec(sum(asym_abs, dims = 1))
+        peak = vec(maximum(asym_abs, dims = 1))
+        peak_weight = parse(Float32, get(ENV, "WAVES_MPC_PEAK_WEIGHT", "2.0"))
+        temporal .+ peak_weight .* peak
+    elseif asym_mode == "report" || asym_mode == "all"
+        # Match scalars in willis_mpc_metrics_report.txt / symmetry reports (same definitions as
+        # willis_analysis_plot.jl `compute_symmetry_metrics`, evaluated on the *predicted* series).
+        asym_abs = abs.(pred_asym)
+        mean_abs = vec(mean(asym_abs, dims = 1))
+        peak_abs = vec(maximum(asym_abs, dims = 1))
+        mean_amp = vec(mean(0.5f0 .* (abs.(left) .+ abs.(right)), dims = 1))
+        peak_amp = vec(maximum(max.(abs.(left), abs.(right)), dims = 1))
+        ratio_mean = mean_abs ./ (mean_amp .+ ϵ)
+        ratio_peak = peak_abs ./ (peak_amp .+ ϵ)
+        # Bring O(1e-6) focal units up to O(1) so they compete with ratios ~ O(1).
+        S = parse(Float32, get(ENV, "WAVES_MPC_REPORT_SCALE", "1.0e6"))
+        w_ma = parse(Float32, get(ENV, "WAVES_MPC_W_MEAN_ABS", "1.0"))
+        w_pa = parse(Float32, get(ENV, "WAVES_MPC_W_PEAK_ABS", "1.0"))
+        w_mamp = parse(Float32, get(ENV, "WAVES_MPC_W_MEAN_AMP", "0.35"))
+        w_pamp = parse(Float32, get(ENV, "WAVES_MPC_W_PEAK_AMP", "0.35"))
+        w_rmu = parse(Float32, get(ENV, "WAVES_MPC_W_RATIO_MEAN", "3.0"))
+        w_rpk = parse(Float32, get(ENV, "WAVES_MPC_W_RATIO_PEAK", "3.0"))
+        S .* (w_ma .* mean_abs .+ w_pa .* peak_abs .+ w_mamp .* mean_amp .+ w_pamp .* peak_amp) .+
+            w_rmu .* ratio_mean .+
+            w_rpk .* ratio_peak
+    else
+        # abs mode: maximize |L-R| over time.
+        vec(sum(abs.(pred_asym), dims = 1))
+    end
+    asym_gain = parse(Float32, get(ENV, "WAVES_MPC_ASYM_GAIN", "1.0"))
+
+    s0 = state(env)
+    start_design = cpu(s0.design)
+    design_after_first = [env.design_space(start_design, cpu(a[i][1])) for i in 1:length(a)]
+    overlap_costs = Float32[overlap_penalty(d) for d in design_after_first]
+    λ_overlap = parse(Float32, get(ENV, "WAVES_MPC_OVERLAP_LAMBDA", "1000.0"))
+
+    action_penalty = compute_action_penalty(a)
+    overlap_penalty_vec = gpu(overlap_costs)
+    if !(length(asym_score) == length(action_penalty) == length(overlap_penalty_vec))
+        error(
+            "MPC shape mismatch: asym_score=$(length(asym_score)), " *
+            "action_penalty=$(length(action_penalty)), overlap=$(length(overlap_penalty_vec)), shots=$(mpc.shots)",
+        )
+    end
+
+    cost = .-(asym_gain .* asym_score) .+ mpc.beta .* action_penalty .+ λ_overlap .* overlap_penalty_vec
+    idx = argmin(cost)
+    return a[idx][1]
+end
+
+const DEFAULT_DATASET_NAME =
+    "fully_adjustable_rmin=0.25_rmax=1.5_n=4_freq=243.66621_Ka=2.0_non_overlap=true"
+
+mpc_device = parse(Int, get(ENV, "WAVES_MPC_DEVICE", get(ENV, "WAVES_TRAIN_DEVICE", "0")))
+Flux.device!(mpc_device)
+
+const STORAGE_PATH = get(ENV, "WAVES_DATA_PATH", joinpath(@__DIR__, "..", "scratch", "data"))
+main_path = joinpath(STORAGE_PATH, get(ENV, "WAVES_DATASET_NAME", DEFAULT_DATASET_NAME))
 data_path = joinpath(main_path, "episodes")
 
-println("Loading Environment")
-env = gpu(BSON.load(joinpath(data_path, "env.bson"))[:env])
-dim = cpu(env.dim)
+function _epoch_num_from_dir(d::String)
+    m = match(r"epoch_(\d+)", basename(d))
+    m === nothing && return nothing
+    return parse(Int, m.captures[1])
+end
+
+function pick_rerun_model_base(run_dir::String)
+    isdir(run_dir) || return run_dir
+    subs = filter(isdir, [joinpath(run_dir, x) for x in readdir(run_dir)])
+    isempty(subs) && return run_dir
+    sort!(subs; by = d -> stat(d).mtime, rev = true)
+    return subs[1]
+end
+
+function resolve_model_path(model_base::String, requested_epoch::String; nearest::Bool = true, strict::Bool = false)
+    requested = joinpath(model_base, requested_epoch, "model.bson")
+    if isfile(requested)
+        return (requested, requested_epoch, false)
+    end
+    strict && return ("", requested_epoch, false)
+
+    epoch_dirs = filter(
+        d -> startswith(basename(d), "epoch_") && isfile(joinpath(d, "model.bson")),
+        [joinpath(model_base, d) for d in readdir(model_base)],
+    )
+    isempty(epoch_dirs) && return ("", requested_epoch, false)
+
+    req = _epoch_num_from_dir(requested_epoch)
+    if !nearest || req === nothing
+        epoch_num(d) = something(_epoch_num_from_dir(d), -1)
+        chosen_dir = sort(epoch_dirs; by = epoch_num)[end]
+        chosen_epoch = basename(chosen_dir)
+        return (joinpath(chosen_dir, "model.bson"), chosen_epoch, true)
+    end
+
+    best = first(
+        sort(
+            epoch_dirs,
+            by = d -> (abs(something(_epoch_num_from_dir(d), 0) - req), -something(_epoch_num_from_dir(d), 0)),
+        ),
+    )
+    alt = basename(best)
+    return (joinpath(best, "model.bson"), alt, true)
+end
+
+const DEFAULT_MODEL_RUN_DIR = get(
+    ENV,
+    "WAVES_MPC_MODEL_RUN_DIR",
+    "",
+)
+run_dir = joinpath(main_path, "models", "RERUN")
+model_base = !isempty(DEFAULT_MODEL_RUN_DIR) ? DEFAULT_MODEL_RUN_DIR : pick_rerun_model_base(run_dir)
+isdir(model_base) || error("MPC model run directory not found: $model_base")
+epoch_number = parse(Int, get(ENV, "WAVES_MPC_EPOCH", "158"))
+requested_epoch = "epoch_$(epoch_number)"
+strict_epoch = lowercase(get(ENV, "WAVES_STRICT_EPOCH", "0")) in ("1", "true", "yes", "y", "on")
+willis_model_path, resolved_epoch, fallback_used = resolve_model_path(
+    model_base,
+    requested_epoch;
+    nearest = !strict_epoch,
+    strict = strict_epoch,
+)
+isempty(willis_model_path) && error("MPC checkpoint not found under $model_base (requested $requested_epoch)")
+fallback_used && @warn "Requested $requested_epoch not found under $model_base; using $resolved_epoch"
+
+println("Loading Willis Environment")
+env_bson = joinpath(data_path, "env.bson")
+if !isfile(env_bson)
+    error("Dataset not found. Run data generation first:\n  julia scripts/data.jl\nExpected env at: $env_bson")
+end
+env = gpu(BSON.load(env_bson)[:env])
 reset!(env)
 policy = RandomDesignPolicy(action_space(env))
 
-println("Loading Models")
-pml_model = gpu(BSON.load(pml_model_path)[:model])
-no_pml_model = gpu(BSON.load(no_pml_model_path)[:model])
-testmode!(pml_model)
-testmode!(no_pml_model)
+println("Loading Willis Model")
+println("Model path: $willis_model_path")
+willis_model = gpu(load_scattered_energy_model_compat(willis_model_path))
+testmode!(willis_model)
+println("Model loaded successfully!")
 
-episode = EpisodeData(path = joinpath(data_path, "episode900/episode.bson"))
-s, a, t, sigma = prepare_data(episode, 2)#length(episode))
+println("Creating Random Shooting MPC Policy (continuous)")
+println(
+    "MPC asym mode: ",
+    lowercase(get(ENV, "WAVES_MPC_ASYM_MODE", "report")),
+    " (set WAVES_MPC_ASYM_MODE=hybrid|abs|squared|signed|report for alternatives)",
+)
+horizon = parse(Int, get(ENV, "WAVES_MPC_HORIZON", "36"))
+beta = parse(Float32, get(ENV, "WAVES_MPC_BETA", "0.06"))
+shots = parse(Int, get(ENV, "WAVES_MPC_SHOTS", "192"))
+min_shots = parse(Int, get(ENV, "WAVES_MPC_MIN_SHOTS", "4"))
+shots = max(shots, min_shots)
 
-idx = 20
-s = gpu(s[idx])
-a = gpu(a[idx])
-t = gpu(t[idx])
+println("Running MPC Episode (this may take a while...)")
+env.actions = parse(Int, get(ENV, "WAVES_MPC_ACTIONS", "60"))
+episode = nothing
+mpc = nothing
+retry_on_oom = lowercase(get(ENV, "WAVES_MPC_RETRY_ON_OOM", "0")) in ("1", "true", "yes", "y", "on")
+if !retry_on_oom
+    # Default behavior: run once with the configured shots (no automatic retry loop).
+    mpc = RandomShooting(policy, willis_model, horizon, shots, beta)
+    episode = WillisData(mpc, env)
+else
+    let shots_local = shots
+        while episode === nothing
+            mpc_try = RandomShooting(policy, willis_model, horizon, shots_local, beta)
+            try
+                episode = WillisData(mpc_try, env)
+                mpc = mpc_try
+            catch e
+                msg = sprint(showerror, e)
+                is_oom = occursin("Out of GPU memory", msg) || occursin("CUDA", msg) && occursin("memory", lowercase(msg))
+                if !is_oom || shots_local <= min_shots
+                    rethrow(e)
+                end
+                new_shots = max(min_shots, shots_local ÷ 2)
+                @warn "MPC OOM with shots=$shots_local. Retrying with shots=$new_shots (set WAVES_MPC_SHOTS / WAVES_MPC_MIN_SHOTS to control)." exception =
+                    (e, catch_backtrace())
+                shots_local = new_shots
+                GC.gc()
+                try
+                    Flux.CUDA.reclaim()
+                catch
+                end
+            end
+        end
+    end
+end
 
-# fig = Figure(resolution = (1920, 1080), fontsize = 45)
-# ax = Axis(fig[1, 1], aspect = 1.0, xlabel = "Space (m)", ylabel = "Space (m)", title = "Wave State at Time = $(cpu(t)[1]) (s)")
-# xlims!(ax, dim.x[1], dim.x[end])
-# ylims!(ax, dim.y[1], dim.y[end])
+println("Saving MPC episode")
+save(episode, joinpath(main_path, "willis_mpc_episode.bson"))
+println("MPC episode saved to: $(joinpath(main_path, "willis_mpc_episode.bson"))")
 
-# heatmap!(ax, dim.x, dim.y, cpu(s.wave_total[:, :, end]), colormap = :ice)
-# mesh!(ax, cpu(s.design))
-# save("design.png", fig)
-
-latent_dim = cpu(pml_model.latent_dim)
-tspan = cpu(flatten_repeated_last_dim(t))
-
-z = cpu(generate_latent_solution(pml_model, s, a, t))
-# pml_z = permutedims(z[:, 2, :, 1] .- z[:, 1, :, 1])
-
-u = permutedims(z[:, 2, :, 1] .- z[:, 1, :, 1])
-c = permutedims(z[:, 6, :, 1] * pml_model.iter.dynamics.C0)
-
-fig = Figure(resolution = (1920, 1080), fontsize = 45)
-ax1 = Axis(fig[1, 1], ylabel = "Space (m)", title = L"u_{sc}^z(x, t)")
-hm1 = heatmap!(ax1, tspan, latent_dim.x, u, colormap = :ice)
-ax1.xticklabelsvisible = false
-ax1.xticksvisible = false
-ax1.titlesize =  60
-
-Colorbar(fig[1, 2], hm1, label = L"m")
-ax2 = Axis(fig[2, 1], xlabel = "Time (s)", ylabel = "Space (m)", title = L"c^z(x, t)")
-ax2.titlesize =  60
-hm2 = heatmap!(ax2, tspan, latent_dim.x, c, colormap = :turbid)
-Colorbar(fig[2, 2], hm2, label = L"m/s")
-save("c.png", fig)
-
-# fig = Figure(resolution = (1920, 1080))
-
-# ax1 = Axis(
-#     fig[1, 1], #, aspect = (1, 5, 1),
-#     title = "Displacement"
-# )
-# heatmap!(ax1, tspan, latent_dim.x, u, colormap = :ice)
-
-# ax2 = Axis(
-#     fig[2, 1], #aspect = (1, 5, 1),
-#     title = "Wave Speed"
-#     )
-# # zlims!(ax2, 0.0f0, pml_model.iter.dynamics.C0)
-# heatmap!(ax2, tspan, latent_dim.x, c, colormap = :delta)
-# save("c.png", fig)
-
-# z = cpu(generate_latent_solution(no_pml_model, s, a, t))
-# no_pml_z = permutedims(z[:, 2, :, 1] .- z[:, 1, :, 1])
-
-# fig = Figure(fontsize = 30)
-# ax1 = Axis(fig[1, 1], ylabel = "Space (m)", title = "PML")
-# ax1.xticklabelsvisible = false
-# heatmap!(ax1, tspan, latent_dim.x, pml_z, colorrange = )
-# ax2 = Axis(fig[2, 1], xlabel = "Time (s)", ylabel = "Space (m)", title = "No PML")
-# heatmap!(ax2, tspan, latent_dim.x, no_pml_z)
-# save("latent.png", fig)
-
-# horizon = 200
-# s = gpu(state(env))
-# a = gpu(build_action_sequence(policy, env, horizon))
-# t = gpu(build_tspan(time(env), env.dt, env.integration_steps, horizon))
-
-######################### Wave Image Plots
-# @time env(policy(env))
-# s1 = state(env)
-# @time env(policy(env))
-# s2 = state(env)
-# @time env(policy(env))
-# s3 = state(env)
-# @time env(policy(env))
-# s4 = state(env)
-# @time env(policy(env))
-# s5 = state(env)
-# @time env(policy(env))
-# s6 = state(env)
-# @time env(policy(env))
-# s7 = state(env)
-# @time env(policy(env))
-# s8 = state(env)
-# @time env(policy(env))
-# s9 = state(env)
-# @time env(policy(env))
-# s10 = state(env)
-
-# wave_image = cpu(s10.wave_total)
-# dim = cpu(env.dim)
-
-# colorrange = (-0.5, 0.5)
-
-# fig = Figure(resolution = (1920, 1080))
-# ax = Axis(fig[1, 1], aspect = 1.0f0)
-# heatmap!(ax, dim.x, dim.y, wave_image[:, :, 1], colormap = "ice", colorrange = colorrange)
-# mesh!(ax, cpu(s8.design))
-# ax.xticklabelsvisible = false
-# ax.xticksvisible = false
-# ax.yticklabelsvisible = false
-# ax.yticksvisible = false
-# save("wave_image1.png", fig)
-
-# fig = Figure(resolution = (1920, 1080))
-# ax = Axis(fig[1, 1], aspect = 1.0f0)
-# heatmap!(ax, dim.x, dim.y, wave_image[:, :, 2], colormap = "ice", colorrange = colorrange)
-# mesh!(ax, cpu(s9.design))
-# ax.xticklabelsvisible = false
-# ax.xticksvisible = false
-# ax.yticklabelsvisible = false
-# ax.yticksvisible = false
-# save("wave_image2.png", fig)
-
-# fig = Figure(resolution = (1920, 1080))
-# ax = Axis(fig[1, 1], aspect = 1.0f0)
-# heatmap!(ax, dim.x, dim.y, wave_image[:, :, 3], colormap = "ice", colorrange = colorrange)
-# mesh!(ax, cpu(s10.design))
-# ax.xticklabelsvisible = false
-# ax.xticksvisible = false
-# ax.yticklabelsvisible = false
-# ax.yticksvisible = false
-# save("wave_image3.png", fig)
-
-# tspan = cpu(flatten_repeated_last_dim(t))
-# sigma = flatten_repeated_last_dim(sigma[1])
-# pml_pred_sigma = cpu(vec(pml_model(s, a, t)))
-# no_pml_pred_sigma = cpu(vec(no_pml_model(s, a, t)))
-############# END WAVE IMAGE PLOTS
-
-
-############# Pred Energy Plot
-# fig = Figure(fontsize = 30)
-# ax = Axis(fig[1, 1], 
-#     # title = "Scattered Energy With Random Control",
-#     xlabel = "Time (s)",
-#     ylabel = "Scattered Energy", 
-#     )
-
-# lines!(ax, tspan, sigma, label = "True Sigma", color = (:blue, 1.0))
-# lines!(ax, tspan, pml_pred_sigma, label = "PML", color = (:orange, 0.5))
-# lines!(ax, tspan, no_pml_pred_sigma, label = "No PML", color = (:green, 0.5))
-# axislegend(ax, position = :rb)
-# save("sigma.png", fig)
-############ END ENERGY PLOT
-
-################## RUN MPC EPISODES
-# horizon = 50
-# shots = 128
-# beta = 1.0f0
-# mpc = RandomShooting(policy, pml_model, horizon, shots, beta)
-# env.actions = 100
-# render!(mpc, env, path = "vid.mp4", seconds = env.actions * 0.5f0)
-
-# s = gpu(state(env))
-# a = gpu(build_action_sequence(mpc.policy, env, mpc.horizon))
-# t = gpu(build_tspan(time(env), env.dt, env.integration_steps, mpc.horizon))
-
-# @time begin
-#     cost, back = Flux.pullback(a) do _a
-#         pred_sigma = mpc.model(s, _a, t)
-#         return sum(pred_sigma) .+ mpc.beta * compute_action_penalty(_a)
-#     end
-#     gs = back(one(cost))[1]
-# end
-
-# fig = Figure()
-# ax = Axis(fig[1, 1])
-# lines!(ax, cpu(vec(pred_sigma)))
-# save("pred_sigma.png", fig)
-# gs = back(one(cost))
-
-# for i in 1:6
-#     episode = generate_episode_data(mpc, env)
-#     save(episode, "mpc_results/pml_mpc_episode_horizon=$(horizon)_$(i).bson")
-# end
+render_video = lowercase(get(ENV, "WAVES_MPC_RENDER_VIDEO", "0")) in ("1", "true", "yes", "y", "on")
+if render_video
+    println("Rendering video...")
+    render!(mpc, env, path = joinpath(main_path, "willis_mpc_video_n=4.mp4"), seconds = env.actions * 0.08f0)
+    println("Video saved to: $(joinpath(main_path, "willis_mpc_video_n=4.mp4"))")
+else
+    println("Skipping video render (set WAVES_MPC_RENDER_VIDEO=1 to enable).")
+end

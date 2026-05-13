@@ -1,9 +1,32 @@
 using CairoMakie
 using BSON
+using CUDA  # CUDA is no longer exported from Flux
+using Flux
+using Flux: DataLoader
+using ReinforcementLearning
+using Waves
 
-Flux.device!(1)
+include("improved_model.jl")
 
-main_path = "/scratch/cmpe299-fa22/tristan/data/actions=200_design_space=build_triple_ring_design_space_freq=1000.0"
+# Select GPU device - prefer device 1 (older A100), fallback to available device
+if CUDA.functional() && length(CUDA.devices()) > 0
+    preferred_device = 1  # Try older A100 GPU first
+    available_devices = length(CUDA.devices())
+    
+    if preferred_device < available_devices
+        CUDA.device!(preferred_device)
+        println("✓ Using GPU device $preferred_device: ", CUDA.name(CUDA.device()))
+    else
+        CUDA.device!(0)  # Fallback to device 0
+        println("⚠ Device $preferred_device not available, using device 0: ", CUDA.name(CUDA.device()))
+    end
+else
+    println("⚠ Warning: CUDA not functional or no devices available")
+end
+
+# Use relative path consistent with data.jl and main.jl
+const STORAGE_PATH = get(ENV, "WAVES_DATA_PATH", joinpath(@__DIR__, "..", "scratch", "data"))
+main_path = joinpath(STORAGE_PATH, "actions=20_design_space=build_triple_ring_design_space_freq=500.0")
 pml_model_path = joinpath(main_path, "models/SinWaveEmbedderV11/horizon=20_nfreq=200_pml=10000.0_lr=0.0001_batchsize=32/epoch_90/model.bson")
 no_pml_model_path = joinpath(main_path, "models/SinWaveEmbedderV11/horizon=20_nfreq=200_pml=0.0_lr=0.0001_batchsize=32/epoch_90/model.bson")
 data_path = joinpath(main_path, "episodes")
@@ -18,7 +41,7 @@ reset!(env)
 policy = RandomDesignPolicy(action_space(env))
 
 println("Preparing Data")
-train_data = Vector{EpisodeData}([EpisodeData(path = joinpath(data_path, "episode$i/episode.bson")) for i in 961:1000])
+train_data = Vector{EpisodeData}([EpisodeData(path = joinpath(data_path, "episode$i/episode.bson")) for i in 1:100])
 
 println("Loading Models")
 pml_model = gpu(BSON.load(pml_model_path)[:model])
@@ -52,13 +75,16 @@ end
 pml_loss = hcat(loss[:pml]...)
 no_pml_loss = hcat(loss[:no_pml]...)
 
+output_dir = mkpath(joinpath(main_path, "visualizations"))
+loss_file = joinpath(output_dir, "loss.bson")
+
 BSON.bson(
-    "loss.bson", 
+    loss_file, 
     horizon = horizons,
     pml_loss = pml_loss, 
     no_pml_loss = no_pml_loss)
 
-data = BSON.load("loss.bson")
+data = BSON.load(loss_file)
 horizon = data[:horizon]
 pml_loss = data[:pml_loss]
 no_pml_loss = data[:no_pml_loss]
@@ -96,5 +122,6 @@ boxplot!(
     label = "No PML")
 
 axislegend(ax, position = :lt)
-save("loss.png", fig)
+save(joinpath(output_dir, "loss.png"), fig)
+println("Saved loss visualization to: $(joinpath(output_dir, "loss.png"))")
 

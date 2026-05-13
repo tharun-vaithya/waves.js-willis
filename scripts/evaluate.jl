@@ -83,7 +83,8 @@ function episode_cost(episode::EpisodeData)
     return sum(episode.sigmas[1]) + sum([sum(episode.sigmas[i][2:end]) for i in 2:length(episode)])
 end
 
-Flux.device!(3)
+using CUDA  # CUDA is no longer exported from Flux
+CUDA.device!(3)  # device! moved from Flux to CUDA in newer versions
 
 main_path = "data/triple_ring_dataset"
 model_path = joinpath(main_path, "models/full_cnn/pml_width=10.0_pml_scale=10000.0_k_size=2_latent_elements=1024/epoch_400/model.bson")

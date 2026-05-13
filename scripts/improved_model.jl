@@ -1,9 +1,201 @@
+using BSON
+using CairoMakie
 using Flux
 using Flux: DataLoader
+using Statistics: mean
 using Optimisers
 using ReinforcementLearning
+using Waves: Recur  # Use Recur from Waves module (custom implementation)
+using Adapt  # For proper GPU transfer
+using CUDA  # For GPU operations
+using Waves: WaveEnvState, NoDesign  # WaveEnvState / NoDesign for GPU transfer helpers
 
 const EPSILON = Float32(1e-3)
+# Scale Willis asymmetry targets to order-1 so gradients are healthy; unscale at inference.
+# Checkpoints trained before this change used unscaled targets; use new training for correct predictions.
+const WILLIS_ASYMMETRY_SCALE = Float32(parse(Float64, get(ENV, "WAVES_ASYMMETRY_SCALE", "1e4")))
+
+# Same weights everywhere: training, validation, evaluate_willis.jl, predictions.jl
+# Tuned for final runs: stronger asymmetry + peak emphasis so L/R curves track GT (not collapsed / flat).
+const WILLIS_LOSS_ASYM_WEIGHT = Float32(parse(Float64, get(ENV, "WAVES_WILLIS_ASYM_WEIGHT", "3.2")))
+const WILLIS_LOSS_PEAK_WEIGHT = Float32(parse(Float64, get(ENV, "WAVES_WILLIS_PEAK_WEIGHT", "3.6")))
+const WILLIS_LOSS_WEIGHT_FLOOR = Float32(parse(Float64, get(ENV, "WAVES_WILLIS_WEIGHT_FLOOR", "0.15")))
+const WILLIS_LOSS_WEIGHT_GAIN = Float32(parse(Float64, get(ENV, "WAVES_WILLIS_WEIGHT_GAIN", "3.0")))
+const WILLIS_LOSS_CHANNEL_WEIGHT = Float32(parse(Float64, get(ENV, "WAVES_WILLIS_CHANNEL_WEIGHT", "0.5")))
+const WILLIS_LOSS_COLLAPSE_WEIGHT = Float32(parse(Float64, get(ENV, "WAVES_WILLIS_COLLAPSE_WEIGHT", "6.0")))
+const WILLIS_LOSS_MIN_ASYM_RATIO = Float32(parse(Float64, get(ENV, "WAVES_WILLIS_MIN_ASYM_RATIO", "0.42")))
+# Design update interval used to compute dc/dt in latent design dynamics.
+# Default 1e-3 matches data defaults (integration_steps=100, dt=1e-5); override if those change.
+const WAVES_DESIGN_DT = Float32(parse(Float64, get(ENV, "WAVES_DESIGN_DT", "1e-3")))
+
+"""
+    willis_targets_scaled_batch(targets, tspans)
+
+Build `(time_flat, 2, batch)` scaled targets exactly like `train_loop` (Willis branch).
+"""
+function willis_targets_scaled_batch(targets, tspans)
+    if length(targets) == 0 || size(targets[1], 1) != 2
+        return nothing
+    end
+    horizon = size(tspans[1], 2)
+    time_steps_per_seq = size(tspans[1], 1)
+    left_mats = AbstractMatrix{Float32}[]
+    right_mats = AbstractMatrix{Float32}[]
+    for target in targets
+        left = reshape(vec(target[1, :]), time_steps_per_seq, horizon)
+        right = reshape(vec(target[2, :]), time_steps_per_seq, horizon)
+        push!(left_mats, left)
+        push!(right_mats, right)
+    end
+    left_f = flatten_repeated_last_dim(left_mats)
+    right_f = flatten_repeated_last_dim(right_mats)
+    left_3 = reshape(left_f, size(left_f, 1), 1, size(left_f, 2))
+    right_3 = reshape(right_f, size(right_f, 1), 1, size(right_f, 2))
+    y = cat(left_3, right_3; dims = 2)
+    return y .* WILLIS_ASYMMETRY_SCALE
+end
+
+"""Move `y` to GPU when `pred` is a `CuArray` so loss/adjoint never mixes host arrays."""
+function align_loss_targets(pred::AbstractArray{T}, y::AbstractArray{S}) where {T,S}
+    pred isa CUDA.CuArray || return y
+    y isa CUDA.CuArray && return y
+    CUDA.functional() || return y
+    return CUDA.cu(Float32.(y))
+end
+
+"""
+    willis_focal_loss(pred, y)
+
+Training / validation loss for Willis 2-channel focal signals (scaled space).
+- channel MSE
+- asymmetry MSE on (L−R)
+- peak-weighted MSE (emphasizes spikes vs long quiet regions)
+"""
+function willis_focal_loss(pred, y)
+    if ndims(pred) < 3 || size(pred, 2) != 2 || ndims(y) < 3 || size(y, 2) != 2
+        return Flux.mse(pred, y)
+    end
+    y = align_loss_targets(pred, y)
+    channel_mse = Flux.mse(pred, y)
+    pred_asym = pred[:, 1, :] .- pred[:, 2, :]
+    true_asym = y[:, 1, :] .- y[:, 2, :]
+    asym_mse = Flux.mse(pred_asym, true_asym)
+    amp = max.(abs.(y[:, 1, :]), abs.(y[:, 2, :]))
+    max_amp = maximum(amp) + Float32(1e-8)
+    w = WILLIS_LOSS_WEIGHT_FLOOR .+ WILLIS_LOSS_WEIGHT_GAIN .* (amp ./ max_amp)
+    # (T, B) -> (T, 1, B) so peak weights broadcast with pred .- y of shape (T, 2, B)
+    T, B = size(w)
+    weights = reshape(w, T, 1, B)
+    peak_mse = mean(weights .* (pred .- y) .^ 2)
+    pred_asym_amp = mean(abs.(pred_asym))
+    true_asym_amp = mean(abs.(true_asym)) + Float32(1e-8)
+    asym_ratio = pred_asym_amp / true_asym_amp
+    collapse_penalty = max(Float32(0), WILLIS_LOSS_MIN_ASYM_RATIO - asym_ratio)^2
+    return WILLIS_LOSS_CHANNEL_WEIGHT * channel_mse +
+           WILLIS_LOSS_ASYM_WEIGHT * asym_mse +
+           WILLIS_LOSS_PEAK_WEIGHT * peak_mse +
+           WILLIS_LOSS_COLLAPSE_WEIGHT * collapse_penalty
+end
+
+"""
+    willis_focal_loss_components(pred, y) -> (total, channel_mse, asym_mse, peak_mse)
+
+Diagnostics only (same decomposition as `willis_focal_loss`).
+"""
+function willis_focal_loss_components(pred, y)
+    if ndims(pred) < 3 || size(pred, 2) != 2 || ndims(y) < 3 || size(y, 2) != 2
+        c = Flux.mse(pred, y)
+        return (c, c, zero(Float32), zero(Float32))
+    end
+    y = align_loss_targets(pred, y)
+    channel_mse = Flux.mse(pred, y)
+    pred_asym = pred[:, 1, :] .- pred[:, 2, :]
+    true_asym = y[:, 1, :] .- y[:, 2, :]
+    asym_mse = Flux.mse(pred_asym, true_asym)
+    amp = max.(abs.(y[:, 1, :]), abs.(y[:, 2, :]))
+    max_amp = maximum(amp) + Float32(1e-8)
+    w = WILLIS_LOSS_WEIGHT_FLOOR .+ WILLIS_LOSS_WEIGHT_GAIN .* (amp ./ max_amp)
+    T, B = size(w)
+    weights = reshape(w, T, 1, B)
+    peak_mse = mean(weights .* (pred .- y) .^ 2)
+    pred_asym_amp = mean(abs.(pred_asym))
+    true_asym_amp = mean(abs.(true_asym)) + Float32(1e-8)
+    asym_ratio = pred_asym_amp / true_asym_amp
+    collapse_penalty = max(Float32(0), WILLIS_LOSS_MIN_ASYM_RATIO - asym_ratio)^2
+    total = WILLIS_LOSS_CHANNEL_WEIGHT * channel_mse +
+        WILLIS_LOSS_ASYM_WEIGHT * asym_mse +
+        WILLIS_LOSS_PEAK_WEIGHT * peak_mse +
+        WILLIS_LOSS_COLLAPSE_WEIGHT * collapse_penalty
+    return (total, channel_mse, asym_mse, peak_mse)
+end
+
+"""
+Helper function to transfer AbstractDesign arrays to GPU.
+Moves arrays inside Cylinders to GPU while keeping the struct on CPU.
+Checks array types first to avoid CUDA.functional() call in differentiable path.
+"""
+function transfer_design_to_gpu(design::Cylinders)
+    # Check if already on GPU by type, avoiding CUDA.functional() call
+    if design.pos isa CUDA.CuArray
+        return design  # Already on GPU
+    elseif CUDA.functional()
+        return Cylinders(
+            CUDA.cu(design.pos),
+            CUDA.cu(design.r),
+            CUDA.cu(design.c)
+        )
+    else
+        return design
+    end
+end
+
+function transfer_design_to_gpu(design::AdjustablePositionScatterers)
+    return AdjustablePositionScatterers(transfer_design_to_gpu(design.cylinders))
+end
+
+function transfer_design_to_gpu(design::AdjustableRadiiScatterers)
+    return AdjustableRadiiScatterers(transfer_design_to_gpu(design.cylinders))
+end
+
+transfer_design_to_gpu(::NoDesign) = NoDesign()
+
+transfer_design_space_to_gpu(ds::DesignSpace) =
+    DesignSpace(transfer_design_to_gpu(ds.low), transfer_design_to_gpu(ds.high))
+
+"""One trajectory `Vector{<:AbstractDesign}` → GPU arrays inside each design."""
+function transfer_action_sequence_to_gpu(seq::Vector{<:AbstractDesign})
+    return [transfer_design_to_gpu(d) for d in seq]
+end
+
+"""
+Helper function to transfer WaveEnvState arrays to GPU.
+Flux.gpu() doesn't always work with @functor structs in tuples, so we manually transfer arrays.
+"""
+function transfer_to_gpu(s::WaveEnvState)
+    return WaveEnvState(
+        s.dim,  # Keep dim on CPU (used for plotting)
+        CUDA.cu(s.tspan),  # Transfer tspan to GPU
+        CUDA.cu(s.wave_total),  # Transfer wave_total to GPU
+        transfer_design_to_gpu(s.design)  # Transfer design arrays to GPU
+    )
+end
+
+function transfer_to_gpu(batch::Tuple)
+    states, actions, tspans, targets = batch  # Generic name 'targets' works for both sigmas and signals
+    if CUDA.functional()
+        # Transfer states (WaveEnvState structs) - only arrays inside go to GPU
+        states_gpu = [transfer_to_gpu(s) for s in states]
+        # Actions must use GPU arrays too: Zygote accumulates ∂L/∂actions; CPU Matrix + CuArray → KernelError
+        actions_gpu = [transfer_action_sequence_to_gpu(seq) for seq in actions]
+        # Transfer tspans - it's Vector{Matrix{Float32}}, convert each matrix individually
+        tspans_gpu = [CUDA.cu(t) for t in tspans]
+        # Transfer targets (sigmas or signals) - it's Vector{Matrix{Float32}}, convert each matrix individually
+        targets_gpu = [CUDA.cu(s) for s in targets]
+        return (states_gpu, actions_gpu, tspans_gpu, targets_gpu)
+    else
+        return batch
+    end
+end
 
 """
 WaveInputLayer is an abstract input layer which handles the conversion from a WaveEnvState
@@ -141,6 +333,25 @@ function (n::LatentWaveNormalization)(x)
     return n.weight .* x
 end
 
+# Named layers to avoid BSON world age issues with anonymous functions
+struct AddEpsilon end
+Flux.@functor AddEpsilon
+Flux.trainable(::AddEpsilon) = (;)
+
+function (::AddEpsilon)(w)
+    return w .+ 1.0f-5
+end
+
+struct ReshapeToFreq
+    nfreq::Int
+end
+Flux.@functor ReshapeToFreq
+Flux.trainable(::ReshapeToFreq) = (;)
+
+function (r::ReshapeToFreq)(b)
+    return reshape(b, r.nfreq, 5, :)
+end
+
 function build_split_hypernet_wave_encoder(;
         latent_dim::OneDim,
         nfreq::Int,
@@ -153,14 +364,14 @@ function build_split_hypernet_wave_encoder(;
     model = Chain(
         # TotalWaveInput(),
         # MeanPool((4, 4)),
-        w -> w .+ 1.0f-5,
+        AddEpsilon(),
         ResidualBlock((3, 3), 3, 32, activation),
         ResidualBlock((3, 3), 32, 64, activation),
         ResidualBlock((3, 3), 64, h_size, activation),
         GlobalMaxPool(),
         Flux.flatten,
         Dense(h_size, 5 * nfreq, tanh),
-        b -> reshape(b, nfreq, 5, :),
+        ReshapeToFreq(nfreq),
         SinWaveEmbedder(latent_dim, nfreq), ## embed into sine wave
         LatentWaveNormalization(latent_dim, WATER)
     )
@@ -175,6 +386,7 @@ struct HypernetDesignEncoder
 end
 
 Flux.@functor HypernetDesignEncoder
+Flux.trainable(m::HypernetDesignEncoder) = (; layers = m.layers)
 
 function HypernetDesignEncoder(
         design_space::DesignSpace,
@@ -199,11 +411,24 @@ function HypernetDesignEncoder(
     return HypernetDesignEncoder(design_space, action_space, layers)
 end
 
+design_fields_on_gpu(d::Cylinders) = d.pos isa CUDA.CuArray
+design_fields_on_gpu(d::AdjustableRadiiScatterers) = design_fields_on_gpu(d.cylinders)
+design_fields_on_gpu(d::AdjustablePositionScatterers) = design_fields_on_gpu(d.cylinders)
+design_fields_on_gpu(::NoDesign) = false
+design_fields_on_gpu(::AbstractDesign) = false
+
 """
-Normalizes the design parameter vector between -1 and 1
+Normalizes the design parameter vector between -1 and 1.
+Keep all operands on one device to avoid CUDA/Zygote mixed host-device broadcasts.
 """
 function normalize(design::AbstractDesign, ds::DesignSpace)
     scale = 2.0f0
+    if CUDA.functional() && design_fields_on_gpu(design)
+        d = transfer_design_to_gpu(design)
+        low = transfer_design_to_gpu(ds.low)
+        high = transfer_design_to_gpu(ds.high)
+        return scale * (vec(d) .- vec(low)) ./ (vec(high) .- vec(low) .+ EPSILON) .- (scale / 2.0f0)
+    end
     return scale * (vec(design) .- vec(ds.low)) ./ (vec(ds.high) .- vec(ds.low) .+ EPSILON) .- (scale / 2.0f0)
 end
 
@@ -212,12 +437,18 @@ A single propagation step for the design, increments the design to the next one 
 action. Produces the wavespeed representation for the new design.
 """
 function (model::HypernetDesignEncoder)(d1::AbstractDesign, a::AbstractDesign)
-    d2 = model.design_space(d1, a)
+    # Ensure designs are on GPU for DesignSpace operations
+    d1_gpu = transfer_design_to_gpu(d1)
+    a_gpu = transfer_design_to_gpu(a)
+    d2 = model.design_space(d1_gpu, a_gpu)
     return (d2, d2)
 end
 
 function (model::HypernetDesignEncoder)(d1::Vector{<: AbstractDesign}, a::Vector{<: AbstractDesign})
-    d2 = model.design_space.(d1, a)
+    # Ensure designs and actions are on GPU for DesignSpace operations
+    d1_gpu = [transfer_design_to_gpu(d) for d in d1]
+    a_gpu = [transfer_design_to_gpu(act) for act in a]
+    d2 = model.design_space.(d1_gpu, a_gpu)
     return (d2, d2)
 end
 
@@ -226,22 +457,33 @@ Generates a sequence of wavespeed functions by evaluating the design after apply
 action.
 """
 function (model::HypernetDesignEncoder)(d::AbstractDesign, a::DesignSequence)
-    recur = Flux.Recur(model, d)
-    design_sequence = vcat(d, [recur(action) for action in a])
+    d_gpu = transfer_design_to_gpu(d)
+    a_gpu = transfer_action_sequence_to_gpu(collect(a))
+    recur = Recur(model, d_gpu)  # Custom Recur wrapper (Flux.Recur was removed)
+    design_sequence = vcat(d_gpu, [recur(action) for action in a_gpu])
     x = hcat(normalize.(design_sequence, [model.design_space])...)[:, :, :]
     return model.layers(x)
 end
 
 (model::HypernetDesignEncoder)(s::WaveEnvState, a::DesignSequence) = model(s.design, a)
 (model::HypernetDesignEncoder)(states::Vector{WaveEnvState}, actions::Vector{<: DesignSequence}) = model(
-    [s.design for s in states], 
+    [transfer_design_to_gpu(s.design) for s in states],  # Ensure designs are on GPU
     hcat(actions...)
     )
 
 function (model::HypernetDesignEncoder)(d::Vector{<: AbstractDesign}, a::Matrix{<: AbstractDesign})
-    recur = Recur(model, d)
+    # Ensure designs are on GPU
+    d_gpu = [transfer_design_to_gpu(design) for design in d]
+    # Ensure actions are on GPU - use comprehension instead of mutation to avoid Zygote issues
+    # Convert matrix row by row to avoid mutation
+    a_gpu_rows = [[transfer_design_to_gpu(a[i, j]) for j in axes(a, 2)] for i in axes(a, 1)]
+    # Convert to matrix format (but keep as vector of vectors to avoid mutation)
+    # We'll process row by row instead
+    
+    recur = Recur(model, d_gpu)  # Custom Recur wrapper (Flux.Recur was removed)
 
-    design_sequences = hcat(d, [recur(a[i, :]) for i in axes(a, 1)]...)
+    # Process each row separately to avoid matrix mutation
+    design_sequences = hcat(d_gpu, [recur(a_gpu_rows[i]) for i in axes(a_gpu_rows, 1)]...)
     x = normalize.(design_sequences, [model.design_space])
     x_batch = cat([hcat(x[i, :]...) for i in axes(x, 1)]..., dims = 3)
     return model.layers(x_batch)
@@ -252,7 +494,7 @@ Converts a sequence of wavespeed fields into an array of (elements x steps x 2) 
 last dimention contains the initial wavespeed field and dwavespeed/dt.
 """
 function build_wavespeed_fields(c::AbstractMatrix{Float32})
-    dc = diff(c, dims = 2) ./ 1.0f-3 ## hardcoded for now
+    dc = diff(c, dims = 2) ./ WAVES_DESIGN_DT
     return cat(c[:, 1:size(c, ndims(c))-1], dc, dims = 3)
 end
 
@@ -260,9 +502,7 @@ end
 Batchwise implementation
 """
 function build_wavespeed_fields(c::AbstractArray{Float32, 3})
-
-    ## currently the 1.0f-3 constant is computed by (steps - 1) * dt
-    dc = diff(c, dims = 2) ./ 1.0f-3 ## hardcoded for now
+    dc = diff(c, dims = 2) ./ WAVES_DESIGN_DT
 
     return cat(
         Flux.unsqueeze(c[:, 1:end-1, :], dims = 3),
@@ -323,10 +563,230 @@ struct ScatteredEnergyModel{D <: AbstractDynamics}
     latent_dim::OneDim
     iter::Integrator{D}
     design_space::DesignSpace
-    mlp::Chain
+    mlp_left::Chain
+    mlp_right::Chain
 end
 
 Flux.@functor ScatteredEnergyModel
+Flux.trainable(m::ScatteredEnergyModel) = (
+    wave_encoder = m.wave_encoder,
+    design_encoder = m.design_encoder,
+    mlp_left = m.mlp_left,
+    mlp_right = m.mlp_right,
+)
+
+"""Load a `ScatteredEnergyModel` from BSON (requires `mlp_left` and `mlp_right`)."""
+function load_scattered_energy_model(path::String)
+    m = BSON.load(path)[:model]
+    if hasproperty(m, :mlp_left) && hasproperty(m, :mlp_right)
+        return m
+    end
+    error(
+        "Model at $path does not have mlp_left/mlp_right (dual decoders). " *
+        "Retrain with scripts/main.jl; old single-decoder checkpoints are incompatible.",
+    )
+end
+
+function _bson_type_name_is_chain(nm)
+    isempty(nm) && return false
+    lastnm = nm[end]
+    return lastnm === :Chain || lastnm == "Chain" || (lastnm isa AbstractString && lastnm == "Chain")
+end
+
+"""
+Fix BSON trees where `Flux.Chain` was stored with one tuple field but deserialized as many `data` entries.
+
+Uses an explicit stack + `IdDict` visited set so large checkpoints do not `StackOverflowError` (mpc-33867).
+"""
+function _patch_flux_chain_struct_nodes!(root)::Int
+    nfix = 0
+    seen = IdDict{Any, Nothing}()
+    stack = Any[root]
+    while !isempty(stack)
+        x = pop!(stack)
+        if x isa AbstractDict
+            haskey(seen, x) && continue
+            seen[x] = nothing
+            if get(x, :tag, nothing) == "struct" && haskey(x, :type) && haskey(x, :data)
+                t = x[:type]
+                if t isa AbstractDict &&
+                   get(t, :tag, nothing) == "datatype" &&
+                   haskey(t, :name) &&
+                   _bson_type_name_is_chain(t[:name]) &&
+                   x[:data] isa AbstractVector &&
+                   length(x[:data]) > 1
+                    x[:data] = Any[Dict{Symbol, Any}(:tag => "tuple", :data => Any[x[:data]...])]
+                    nfix += 1
+                end
+            end
+            for v in values(x)
+                if v isa AbstractDict || v isa AbstractVector
+                    push!(stack, v)
+                end
+            end
+        elseif x isa AbstractVector
+            haskey(seen, x) && continue
+            seen[x] = nothing
+            for v in x
+                if v isa AbstractDict || v isa AbstractVector
+                    push!(stack, v)
+                end
+            end
+        end
+    end
+    return nfix
+end
+
+function _bson_datatype_last_name(t)::Union{Nothing, String}
+    t isa AbstractDict || return nothing
+    get(t, :tag, nothing) == "datatype" || return nothing
+    haskey(t, :name) || return nothing
+    n = t[:name]
+    (n isa AbstractVector || n isa Tuple) && !isempty(n) || return nothing
+    return String(n[end])
+end
+
+"""Append flattened bitstype array payloads from a parsed BSON tree (DFS), skipping fixed embeddings."""
+function _append_bson_trainable_arrays!(d, out::Vector{Float32}, skip_arrays::Bool)
+    # Some BSON/Flux versions expose numeric arrays directly in the parsed tree
+    # (instead of `:tag => "array"` nodes). Harvest those first.
+    if d isa AbstractArray{<:AbstractFloat}
+        skip_arrays || append!(out, vec(Float32.(d)))
+        return nothing
+    elseif d isa Tuple || d isa NamedTuple
+        for x in d
+            if x isa AbstractDict || x isa AbstractVector || x isa Tuple || x isa NamedTuple || x isa AbstractArray
+                _append_bson_trainable_arrays!(x, out, skip_arrays)
+            end
+        end
+        return nothing
+    elseif d isa AbstractDict
+        tag = get(d, :tag, nothing)
+        if tag == "array" && !skip_arrays && haskey(d, :type) && haskey(d, :data) && haskey(d, :size)
+            typ = d[:type]
+            sz = Tuple(Int.(d[:size]))
+            nbytes = prod(sz) * sizeof(typ)
+            buf = d[:data]
+            buf = buf isa Vector{UInt8} ? buf : Vector{UInt8}(buf)
+            length(buf) == nbytes || return
+            if typ === Float32
+                append!(out, vec(reshape(reinterpret(Float32, buf), sz)))
+            elseif typ === Float64
+                tmp = vec(reshape(reinterpret(Float64, buf), sz))
+                append!(out, Float32.(tmp))
+            end
+            return
+        end
+        if tag == "struct" && haskey(d, :data)
+            nm = _bson_datatype_last_name(get(d, :type, nothing))
+            child_skip =
+                skip_arrays ||
+                (nm !== nothing && nm in (
+                    "SinWaveEmbedder",
+                    "LatentWaveNormalization",
+                    "FrequencyDomain",
+                    "NonTrainableScale",
+                    "AddEpsilon",
+                    "LatentDynamics",
+                    "LatentWillisDynamics",
+                    "DesignSpace",
+                    "Cylinders",
+                    "AdjustablePositionScatterers",
+                ))
+            for x in d[:data]
+                _append_bson_trainable_arrays!(x, out, child_skip)
+            end
+            return
+        end
+        if tag == "tuple" && haskey(d, :data)
+            for x in d[:data]
+                _append_bson_trainable_arrays!(x, out, skip_arrays)
+            end
+            return
+        end
+        for v in values(d)
+            if v isa AbstractDict || v isa AbstractVector || v isa Tuple || v isa NamedTuple || v isa AbstractArray
+                _append_bson_trainable_arrays!(v, out, skip_arrays)
+            end
+        end
+    elseif d isa AbstractVector
+        for x in d
+            if x isa AbstractDict || x isa AbstractVector || x isa Tuple || x isa NamedTuple || x isa AbstractArray
+                _append_bson_trainable_arrays!(x, out, skip_arrays)
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+Rebuild trainable weights from raw BSON when full `raise` fails (mpc-33873 / invalid struct allocation).
+`template` must be CPU and match the checkpoint architecture (same hyperparameters as training).
+"""
+function graft_scattered_energy_weights_from_bson(template::ScatteredEnergyModel, path::String)
+    raw = BSON.parse(path)
+    haskey(raw, :model) || error("BSON file has no :model entry: $path")
+    flat = Float32[]
+    _append_bson_trainable_arrays!(raw[:model], flat, false)
+    ps, re = Flux.destructure(cpu(template))
+    length(flat) == length(ps) || error(
+        "Checkpoint parameter length $(length(flat)) does not match freshly built model $(length(ps)). " *
+        "Check that the model run folder name matches training (latent_gs, latent_elements, h, nfreq, …).",
+    )
+    copyto!(ps, flat)
+    return re(ps)
+end
+
+"""
+Load a `ScatteredEnergyModel` with BSON workarounds:
+- Some Flux/BSON combinations fail `Chain` reconstruction (`invalid struct allocation`); we patch the
+  parsed document so `Chain` layers are wrapped in a single tuple field before raising.
+- Older checkpoints may expose one `mlp` decoder; duplicate to `mlp_left` / `mlp_right`.
+- If BSON `raise` still fails, pass `template_supplier` (zero-arg, returns CPU `ScatteredEnergyModel`);
+  we then graft flat weights from BSON (`graft_scattered_energy_weights_from_bson`).
+"""
+function load_scattered_energy_model_compat(path::String; template_supplier = nothing)
+    try
+        return load_scattered_energy_model(path)
+    catch err
+        raw = BSON.parse(path)
+        nfix = _patch_flux_chain_struct_nodes!(raw)
+        nfix > 0 &&
+            @warn "Patched $nfix Flux.Chain BSON node(s) for deserialization (flattened layer list)."
+        try
+            m = BSON.raise_recursive(raw, Main)[:model]
+            if hasproperty(m, :mlp_left) && hasproperty(m, :mlp_right)
+                return m
+            end
+            if hasproperty(m, :mlp) &&
+               hasproperty(m, :wave_encoder) &&
+               hasproperty(m, :design_encoder) &&
+               hasproperty(m, :latent_dim) &&
+               hasproperty(m, :iter) &&
+               hasproperty(m, :design_space)
+                @warn "Legacy single-decoder checkpoint detected; duplicating decoder for left/right compatibility."
+                mlp_left = getproperty(m, :mlp)
+                mlp_right = deepcopy(mlp_left)
+                return ScatteredEnergyModel(
+                    getproperty(m, :wave_encoder),
+                    getproperty(m, :design_encoder),
+                    getproperty(m, :latent_dim),
+                    getproperty(m, :iter),
+                    getproperty(m, :design_space),
+                    mlp_left,
+                    mlp_right,
+                )
+            end
+            error("Loaded BSON model has unexpected fields (no mlp_left/mlp_right or legacy mlp).")
+        catch err2
+            template_supplier === nothing && rethrow(err2)
+            @warn "BSON.raise_recursive failed ($(typeof(err2))); grafting weights onto a fresh CPU template." exception =
+                (err2, catch_backtrace())
+            tpl = template_supplier()::ScatteredEnergyModel
+            return graft_scattered_energy_weights_from_bson(tpl, path)
+        end
+    end
+end
 
 mutable struct CustomRecur{T,S}
     cell::T
@@ -452,7 +912,7 @@ function visualize!(model, s::WaveEnvState, a::Vector{<: AbstractDesign}, tspan:
     z = generate_latent_solution(model, s, a, tspan)
     
     tspan = cpu(flatten_repeated_last_dim(tspan))
-    sigma_pred = vec(cpu(model.mlp(z[:, :, :, [1]])))
+    sigma_pred = vec(cpu(model.mlp_left(z[:, :, :, [1]])))
     sigma_true = cpu(flatten_repeated_last_dim(sigma))
 
     plot_latent_simulation_and_scattered_energy!(model, tspan, cpu(z[:, :, :, 1]), sigma_pred, sigma_true, path = joinpath(path, "latent.png"))
@@ -466,10 +926,24 @@ function visualize!(model, s::WaveEnvState, a::Vector{<: AbstractDesign}, tspan:
     return nothing
 end
 
+"""
+    train_loop(model; loss_func, train_loader, val_loader, ...)
+
+Each epoch runs up to `train_steps` / `val_steps` batches from the loaders.
+
+**Learning rate:** epoch 1 uses the learning rate from `Optimisers.setup(Adam(lr), ...)`.
+For epoch ≥ 2, at the **start** of the epoch we apply `Optimisers.adjust` with
+`lr * decay_rate^(epoch-1)`, which matches the previous behavior of adjusting with
+`lr * decay_rate^i` at the **end** of epoch `i`.
+
+**Fixes:** validation inner loop no longer shadowed the epoch counter; train/val means
+average only the batch losses actually computed (safe if a loader yields fewer batches
+than `train_steps` / `val_steps`).
+"""
 function train_loop(
         model::ScatteredEnergyModel;
         loss_func::Function,
-        train_steps::Int, ## only really effects validation frequency
+        train_steps::Int,
         train_loader::DataLoader,
         val_steps::Int,
         val_loader::DataLoader,
@@ -482,88 +956,123 @@ function train_loop(
         opt)
 
     opt_state = Optimisers.setup(opt, model)
-    metrics = Dict(
-        :train_loss => Vector{Float32}(), 
-        :val_loss => Vector{Float32}())
+    metrics = Dict(:train_loss => Vector{Float32}(), :val_loss => Vector{Float32}())
+    lr_f = Float32(lr)
 
-    for i in 1:epochs
-        epoch_loss = Vector{Float32}()
+    for epoch in 1:epochs
+        if epoch > 1
+            epoch_lr = lr_f * (decay_rate ^ (epoch - 1))
+            opt_state = Optimisers.adjust(opt_state, epoch_lr)
+        end
 
+        train_losses = Float32[]
         trainmode!(model)
+
         for (j, batch) in enumerate(train_loader)
             print("#")
-            states, actions, tspans, sigmas = gpu(batch)
+            states, actions, tspans, targets = if CUDA.functional()
+                transfer_to_gpu(batch)
+            else
+                batch
+            end
 
-            y = flatten_repeated_last_dim(sigmas)
+            y = if length(targets) > 0 && size(targets[1], 1) == 2
+                wt = willis_targets_scaled_batch(targets, tspans)
+                wt === nothing && error("willis_targets_scaled_batch returned nothing; expected 2-row Willis signals.")
+                wt
+            else
+                flatten_repeated_last_dim(targets)
+            end
+
+            if epoch == 1 && j == 1
+                y_cpu = cpu(y)
+                println(
+                    "\n[Train] target y: size=$(size(y_cpu)), mean(|y|)=",
+                    sum(abs.(y_cpu)) / max(1, length(y_cpu)),
+                    ", max(|y|)=", maximum(abs.(y_cpu)),
+                )
+            end
+
             loss, back = Flux.pullback(m -> loss_func(m(states, actions, tspans), y), model)
             gs = back(one(loss))[1]
-
-            push!(epoch_loss, loss)
+            push!(train_losses, Float32(loss))
             opt_state, model = Optimisers.update(opt_state, model, gs)
 
-            if j == train_steps
-                break
-            end
+            j >= train_steps && break
         end
 
         println("")
+        n_train = length(train_losses)
+        n_train == 0 && error("train_loader produced no batches; check DataLoader / dataset.")
+        train_mean = mean(train_losses)
+        push!(metrics[:train_loss], train_mean)
 
-        opt_state = Optimisers.adjust(opt_state, lr * decay_rate ^ i)
-
-        push!(metrics[:train_loss], sum(epoch_loss) / train_steps)
-        epoch_loss = Vector{Float32}()
-        epoch_path = mkpath(joinpath(path, "epoch_$i"))
-
+        epoch_path = mkpath(joinpath(path, "epoch_$epoch"))
+        val_losses = Float32[]
         testmode!(model)
 
-        k = 1
+        eval_path = evaluation_samples > 0 ? mkpath(joinpath(epoch_path, "eval")) : ""
 
+        viz_k = 1
         for (j, batch) in enumerate(val_loader)
-            states, actions, tspans, sigmas = gpu(batch)
+            states, actions, tspans, targets = if CUDA.functional()
+                transfer_to_gpu(batch)
+            else
+                batch
+            end
 
-            y = flatten_repeated_last_dim(sigmas)
+            y = if length(targets) > 0 && size(targets[1], 1) == 2
+                wt = willis_targets_scaled_batch(targets, tspans)
+                wt === nothing && error("willis_targets_scaled_batch returned nothing; expected 2-row Willis signals.")
+                wt
+            else
+                flatten_repeated_last_dim(targets)
+            end
+
             loss = loss_func(model(states, actions, tspans), y)
+            push!(val_losses, Float32(loss))
 
-            push!(epoch_loss, loss)
-
-            eval_path = mkpath(joinpath(epoch_path, "eval"))
-
-            if k <= evaluation_samples
-                for (i, (s, a, tspan, sigma)) in enumerate(zip(states, actions, tspans, sigmas))
-
-                    @time visualize!(model, s, a, tspan, sigma, path = mkpath(joinpath(eval_path, "$k")))
-
-                    k += 1
-                    if k >= evaluation_samples
-                        break
+            if viz_k <= evaluation_samples
+                for (_, (s, a, tspan, target)) in enumerate(zip(states, actions, tspans, targets))
+                    sigma_viz = if size(target, 1) == 2
+                        target[1:1, :] .- target[2:2, :]
+                    else
+                        target
                     end
+                    @time visualize!(model, s, a, tspan, sigma_viz, path = mkpath(joinpath(eval_path, "$viz_k")))
+                    viz_k += 1
+                    viz_k > evaluation_samples && break
                 end
             end
 
-            if j == val_steps
-                break
-            end
+            j >= val_steps && break
         end
 
-        push!(metrics[:val_loss], sum(epoch_loss) / val_steps)
+        n_val = length(val_losses)
+        n_val == 0 && error("val_loader produced no batches; check DataLoader / dataset.")
+        val_mean = mean(val_losses)
+        push!(metrics[:val_loss], val_mean)
 
         fig = Figure()
-        ax = Axis(fig[1,1], title = "Loss History", xlabel = "Epoch", ylabel = "Loss Value")
+        ax = Axis(fig[1, 1], title = "Loss History", xlabel = "Epoch", ylabel = "Loss Value")
         lines!(ax, metrics[:train_loss], color = :blue, label = "Train")
         lines!(ax, metrics[:val_loss], color = :orange, label = "Val")
         axislegend(ax)
         save(joinpath(epoch_path, "loss.png"), fig)
 
-        train_loss = metrics[:train_loss][end]
-        val_loss = metrics[:val_loss][end]
-        println("Epoch: $i, Train Loss: $train_loss, Val Loss: $val_loss")
+        cur_lr = epoch == 1 ? lr_f : lr_f * (decay_rate ^ (epoch - 1))
+        println(
+            "Epoch: $epoch  lr=$(round(cur_lr, sigdigits=6))  Train: $train_mean ($n_train batches)  Val: $val_mean ($n_val batches)",
+        )
 
-        if i % checkpoint_every == 0 || i == epochs
+        if epoch % checkpoint_every == 0 || epoch == epochs
             println("Checkpointing")
             BSON.bson(joinpath(epoch_path, "model.bson"), model = cpu(model))
             BSON.bson(joinpath(epoch_path, "opt_state.bson"), opt_state = cpu(opt_state))
         end
     end
+
+    return metrics
 end
 
 function overfit(
@@ -635,6 +1144,8 @@ function build_scattered_wave_decoder(latent_elements::Int, h_size::Int, k_size:
         Conv((k_size,), h_size => h_size, activation),
 
         Conv((1,), h_size => 1),
+        # Physical constraint: focal scattered-energy signal is nonnegative.
+        x -> softplus.(x),
         # Flux.flatten
     )
 end

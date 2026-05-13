@@ -33,18 +33,38 @@ function render!(;
         seconds::Float32 = 1.0f0,
         minimum_value = -1.0f0,
         maximum_value = 1.0f0,
-        path::String)
+        path::String,
+        colormap = :jet,
+        show_colorbar::Bool = true,
+        colorbar_label::AbstractString = "Pressure field")
 
     fig = Figure()
 
-    ax = Axis(fig[1, 1], aspect = 1.0f0, title = "Total Field", xlabel = "Distance (m)", ylabel = "Distance (m)")
+    ax = Axis(
+        fig[1, 1],
+        aspect = 1.0f0,
+        title = "Total Field",
+        xlabel = "Distance (m)",
+        ylabel = "Distance (m)"
+    )
 
     frames = Int(round(FRAMES_PER_SECOND * seconds))
     tspan = range(tspan[1], tspan[end], frames)
 
     CairoMakie.record(fig, path, tspan, framerate = FRAMES_PER_SECOND) do t
         empty!(ax)
-        heatmap!(ax, dim.x, dim.y, u_total(t), colormap = :ice, colorrange = (minimum_value, maximum_value))
+        hm = heatmap!(
+            ax,
+            dim.x,
+            dim.y,
+            u_total(t),
+            colormap = colormap,
+            colorrange = (minimum_value, maximum_value)
+        )
+
+        if show_colorbar
+            Colorbar(fig[1, 2], hm, label = colorbar_label)
+        end
         
         if !isnothing(design)
             mesh!(ax, design(t))

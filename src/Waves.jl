@@ -7,7 +7,8 @@ export
     AbstractInitialWave, 
     AbstractInitialDesign, 
     AbstractDynamics,
-    AbstractSensor
+    AbstractSensor,
+    Recur  # Custom Recur wrapper (Flux.Recur was removed)
 
 using SparseArrays
 using IntervalSets
@@ -18,9 +19,7 @@ using Interpolations: Extrapolation
 
 using Flux
 using Flux: 
-    CUDA,
     flatten, 
-    Recur, 
     batch, 
     unbatch, 
     pullback, 
@@ -29,6 +28,22 @@ using Flux:
     norm, 
     mse, 
     DataLoader
+    # Recur removed - using custom implementation where needed
+using CUDA  # CUDA is no longer exported from Flux in newer versions
+
+# Recur wrapper - Flux.Recur was removed in newer versions, so we define our own
+mutable struct Recur{F,S}
+    cell::F
+    state::S
+end
+
+function (r::Recur)(x...)
+    r.state, y = r.cell(r.state, x...)
+    return y
+end
+
+Flux.@functor Recur
+Flux.trainable(r::Recur) = (; cell = r.cell)
 
 using ChainRulesCore
 using Optimisers

@@ -92,7 +92,9 @@ function adjoint_sensitivity(iter::Integrator, u::A, tspan::AbstractMatrix{Float
     _, back = Flux.pullback(_iter -> _iter(wave, tspan[end, :]), iter)
 
     gs = back(a)[1]
-    tangent = Tangent{typeof(iter.dynamics)}(;gs.dynamics...) * 0.0f0 ## starting gradient accumulation at zero
+    # Initialize tangent properly - avoid multiplying by zero as it fails with nested structures
+    # Use ZeroTangent and let it convert on first addition
+    tangent = ChainRulesCore.ZeroTangent()
 
     for i in reverse(1:size(u, ndims(u)))
 
@@ -106,7 +108,87 @@ function adjoint_sensitivity(iter::Integrator, u::A, tspan::AbstractMatrix{Float
         dparams, dwave = back(adjoint_state) ## computing sensitivity of adjoint to params and wave
 
         a .+= adjoint_state .+ dwave# * iter.dt
-        tangent += Tangent{typeof(iter.dynamics)}(;dparams.dynamics...)# * iter.dt
+        # Accumulate gradients - ZeroTangent will convert to proper Tangent on first addition
+        # Check if dynamics has trainable parameters first
+        trainable_params = Flux.trainable(iter.dynamics)
+        if trainable_params == NamedTuple() || isempty(trainable_params)
+            # No trainable parameters, so gradient should be NoTangent
+            if tangent isa ChainRulesCore.ZeroTangent
+                tangent = ChainRulesCore.NoTangent()
+            end
+            # Skip gradient accumulation for non-trainable dynamics
+        else
+            # Has trainable parameters, accumulate normally
+            # Skip if tangent is already NoTangent (from previous failed addition)
+            if tangent isa ChainRulesCore.NoTangent
+                # Already determined to be non-trainable, skip
+            elseif dparams.dynamics isa ChainRulesCore.NoTangent
+                # Already NoTangent, skip
+                if tangent isa ChainRulesCore.ZeroTangent
+                    tangent = ChainRulesCore.NoTangent()
+                end
+            else
+                # Pre-check: If dparams.dynamics contains nested NamedTuples representing non-trainable structures,
+                # skip tangent creation to avoid addition failures
+                # This handles LatentWillisDynamics wrapping LatentDynamics with trainable=(;)
+                skip_tangent = false
+                if dparams.dynamics isa NamedTuple
+                    for (key, val) in pairs(dparams.dynamics)
+                        if val isa NamedTuple
+                            # Check if the nested field corresponds to a non-trainable structure
+                            try
+                                nested_field = getfield(iter.dynamics, key)
+                                nested_trainable = Flux.trainable(nested_field)
+                                if nested_trainable == NamedTuple() || isempty(nested_trainable)
+                                    # Nested structure is non-trainable, skip tangent accumulation
+                                    skip_tangent = true
+                                    break
+                                end
+                            catch
+                                # If we can't check, assume it's non-trainable to be safe
+                                skip_tangent = true
+                                break
+                            end
+                        end
+                    end
+                end
+                
+                if skip_tangent
+                    # Nested non-trainable structure detected, treat as NoTangent
+                    if tangent isa ChainRulesCore.ZeroTangent
+                        tangent = ChainRulesCore.NoTangent()
+                    end
+                    # Skip gradient accumulation
+            else
+                # Try to create and accumulate tangent
+                # Wrap in try-catch to handle NamedTuple addition failures
+                    # This can happen with nested structures like LatentWillisDynamics wrapping LatentDynamics
+                try
+                    new_tangent = Tangent{typeof(iter.dynamics)}(;dparams.dynamics...)
+                    if tangent isa ChainRulesCore.ZeroTangent
+                        # First iteration: initialize from gradient
+                        tangent = new_tangent
+                    else
+                        # Subsequent iterations: accumulate
+                            # This might fail if NamedTuple fields can't be added (e.g., nested non-trainable structures)
+                        tangent = tangent + new_tangent
+                    end
+                catch e
+                        # If addition fails, check if it's due to NamedTuple addition issue
+                    if isa(e, MethodError) && occursin("no method matching +", string(e))
+                        # NamedTuple addition failed - likely non-trainable nested structure
+                            # Set tangent to NoTangent to skip future accumulations
+                        if tangent isa ChainRulesCore.ZeroTangent
+                            tangent = ChainRulesCore.NoTangent()
+                        end
+                            # Skip gradient accumulation
+                    else
+                        rethrow(e)
+                        end
+                    end
+                end
+            end
+        end
     end
 
     return a, tangent

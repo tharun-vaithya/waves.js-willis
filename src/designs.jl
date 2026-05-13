@@ -61,6 +61,11 @@ Base.:*(::NoDesign, ::NoDesign) = NoDesign()
 Base.:/(n::Float32, ::NoDesign) = NoDesign()
 Base.zero(d::NoDesign) = d
 speed(::NoDesign, ::AbstractArray{Float32}, ambient_speed::Float32) = ambient_speed
+Base.clamp(d::NoDesign, ::NoDesign, ::NoDesign) = d
+Base.rand(::DesignSpace{NoDesign}) = NoDesign()
+function build_action_space(::NoDesign, ::Float32)
+    return DesignSpace(NoDesign(), NoDesign())
+end
 
 """
 Basic building block for a simple configuration of cylindrical objects.
@@ -84,7 +89,41 @@ Base.:*(c1::Cylinders, c2::Cylinders) = Cylinders(c1.pos .* c2.pos, c1.r .* c2.r
 Base.:/(n::Float32, cylinders::Cylinders) = Cylinders(n ./ cylinders.pos, n ./ cylinders.r, n ./ cylinders.c)
 Base.zero(cyls::Cylinders) = Cylinders(cyls.pos * 0.0f0, cyls.r * 0.0f0, cyls.c * 0.0f0)
 Base.length(cyls::Cylinders) = length(cyls.r)
-Base.clamp(cyls::Cylinders, low::Cylinders, high::Cylinders) = Cylinders(clamp.(cyls.pos, low.pos, high.pos), clamp.(cyls.r, low.r, high.r), clamp.(cyls.c, low.c, high.c))
+
+"""Host `Array{Float32}` copy for cylinder fields (CPU or `CuArray`)."""
+function _cylinder_field_host(x::AbstractArray{Float32})
+    return x isa CUDA.CuArray ? Array(x) : Array{Float32}(x)
+end
+
+function Base.clamp(cyls::Cylinders, low::Cylinders, high::Cylinders)
+    # Ensure all arguments to the broadcast live on the same device.
+    # When `cyls` is on the CPU but bounds were stored on the GPU (common for
+    # env.design_space built under CUDA), move bounds to CPU so we never mix
+    # Matrix{Float32} with CuArray in one clamp broadcast.
+    #
+    # When `cyls` is on the GPU: keep clamp on-device so Zygote+CUDA pullbacks
+    # do not mix host Vector{Float32} tangents with CuArray (Zygote.accum kernel error).
+    # (Older builds used a host round-trip here to dodge driver issues; if that resurfaces,
+    # gate this path behind an ENV flag.)
+    dev = get_device(cyls.pos)
+
+    if dev == Val{:gpu}()
+        return Cylinders(
+            clamp.(cyls.pos, low.pos, high.pos),
+            clamp.(cyls.r, low.r, high.r),
+            clamp.(cyls.c, low.c, high.c),
+        )
+    else
+        # Bounds may live on GPU (e.g. DesignSpace built when CUDA was active); cyls here is CPU.
+        to_cpu(a::AbstractArray) = a isa CUDA.CuArray ? Array(a) : a
+        return Cylinders(
+            clamp.(cyls.pos, to_cpu(low.pos), to_cpu(high.pos)),
+            clamp.(cyls.r, to_cpu(low.r), to_cpu(high.r)),
+            clamp.(cyls.c, to_cpu(low.c), to_cpu(high.c)),
+        )
+    end
+end
+
 Base.vec(cyls::Cylinders) = vcat(vec(cyls.pos), vec(cyls.r), vec(cyls.c))
 
 function build_action_space(cyls::Cylinders, scale::Float32)
@@ -235,10 +274,19 @@ function CairoMakie.mesh!(ax::Axis, design::Cloak)
 end
 
 function get_device(x::AbstractArray)
+    # Check if array is on GPU using CUDA.jl
+    # Flux.device() is deprecated, use CUDA array type checking instead
     if x isa LinearAlgebra.Adjoint
-        return Flux.device(x.parent)
+        x_check = x.parent
     else
-        return Flux.device(x)
+        x_check = x
+    end
+    
+    # Check if it's a CuArray (GPU) or regular Array (CPU)
+    if x_check isa CUDA.CuArray
+        return Val{:gpu}()
+    else
+        return Val{:cpu}()
     end
 end
 

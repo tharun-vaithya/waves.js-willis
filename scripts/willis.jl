@@ -1,6 +1,7 @@
 using Waves
 using Waves: build_tspan, update_design
 using Flux
+using ChainRulesCore: @ignore_derivatives
 using ReinforcementLearning
 using DataStructures: CircularBuffer
 using CairoMakie
@@ -235,7 +236,7 @@ end
 function decode_signal(model::ScatteredEnergyModel{LatentWillisDynamics}, z::AbstractArray{Float32, 4})
     z_left = hcat(z[:, 1:5, :, :], z[:, end-1:end, :, :])
     z_right = hcat(z[:, 6:10, :, :], z[:, end-1:end, :, :])
-    return hcat(model.mlp(z_left), model.mlp(z_right))
+    return hcat(model.mlp_left(z_left), model.mlp_right(z_right))
 end
 
 mutable struct WillisEnv <: AbstractEnv
@@ -367,6 +368,38 @@ end
 Flux.@functor WillisData
 Base.length(episode::WillisData) = length(episode.states)
 
+"""Load a saved episode from `scripts/data.jl` (`.../episodeN/episode.bson`)."""
+function WillisData(; path::String)
+    raw = BSON.load(path)
+    states = identity.(raw[:states])
+    actions = identity.(raw[:actions])
+    tspans = raw[:tspans]
+    signals = raw[:signals]
+    return WillisData(states, actions, tspans, signals)
+end
+
+"""Sliding windows of length `horizon` (mirrors `Waves.prepare_data(::EpisodeData)`, with focal `signals`)."""
+function prepare_data(episode::WillisData, horizon::Int)
+    states = WaveEnvState[]
+    actions = Vector{<:AbstractDesign}[]
+    tspans = AbstractMatrix{Float32}[]
+    signals = AbstractMatrix{Float32}[]
+
+    n = horizon - 1
+    for i in 1:(length(episode) - n)
+        boundary = i + n
+        push!(states, episode.states[i])
+        push!(actions, episode.actions[i:boundary])
+        push!(tspans, hcat(episode.tspans[i:boundary]...))
+        push!(signals, hcat(episode.signals[i:boundary]...))
+    end
+    return (states, actions, tspans, signals)
+end
+
+function prepare_data(data::Vector{WillisData}, horizon::Int)
+    return vcat.(prepare_data.(data, horizon)...)
+end
+
 function WillisData(policy::AbstractPolicy, env::WillisEnv)
     states = WaveEnvState[]
     actions = AbstractDesign[]
@@ -480,7 +513,7 @@ env = gpu(WillisEnv(
 
 reset!(env)
 policy = RandomDesignPolicy(action_space(env))
-# episode = WillisData(policy, env)
+episode = WillisData(policy, env)
 
 latent_elements = 512
 latent_dim = OneDim(20.0f0, latent_elements)
@@ -492,24 +525,37 @@ nfreq = 50 #200
 k_size = 2
 
 wave_encoder = build_split_hypernet_wave_encoder(latent_dim = latent_dim, nfreq = nfreq, h_size = h_size, activation = activation)
-design_encoder = HypernetDesignEncoder(env.design_space, action_space(env), nfreq, h_size, activation, latent_dim)
+# Bounds must live on GPU for Zygote: ∂clamp/∂low mixes Vector{Float32} with CuArray if low/high stay CPU.
+design_space_gpu = CUDA.functional() ? transfer_design_space_to_gpu(env.design_space) : env.design_space
+action_space_gpu = CUDA.functional() ? transfer_design_space_to_gpu(action_space(env)) : action_space(env)
+design_encoder = HypernetDesignEncoder(design_space_gpu, action_space_gpu, nfreq, h_size, activation, latent_dim)
 dyn = LatentWillisDynamics(latent_dim, ambient_speed = env.dynamics.ambient_speed, freq = env.dynamics.source¹.freq, pml_width = pml_width, pml_scale = pml_scale)
 iter = Integrator(runge_kutta, dyn, 0.0f0, env.dt, env.integration_steps)
-mlp = build_scattered_wave_decoder(latent_elements, h_size, k_size, activation)
+mlp_left = build_scattered_wave_decoder(latent_elements, h_size, k_size, activation)
+mlp_right = build_scattered_wave_decoder(latent_elements, h_size, k_size, activation)
 println("Constructing Model")
-model = gpu(ScatteredEnergyModel(wave_encoder, design_encoder, latent_dim, iter, env.design_space, mlp))
+model = gpu(ScatteredEnergyModel(wave_encoder, design_encoder, latent_dim, iter, design_space_gpu, mlp_left, mlp_right))
 
-s = gpu(episode.states[end-2])
-a = gpu(episode.actions[end-2:end])
-t = gpu(hcat(episode.tspans[end-2:end]...))
-signal = gpu(cat(episode.signals[end-2:end]..., dims = 3))
-signal = permutedims(flatten_repeated_last_dim(signal))[:, :, :]
+# Flux.gpu() does not reliably move nested designs; mixed CPU/GPU in normalize → Zygote/CUDA KernelError.
+s = transfer_to_gpu(episode.states[end-2])
+a = transfer_action_sequence_to_gpu(collect(episode.actions[end-2:end]))
+t = CUDA.cu(hcat(episode.tspans[end-2:end]...))
+signal = let raw = CUDA.cu(cat(episode.signals[end-2:end]..., dims = 3))
+    permutedims(flatten_repeated_last_dim(raw))[:, :, :]
+end
 # pred_signal = model(s, a, t)
 
 opt = Optimisers.Adam(1e-3)
 opt_state = Optimisers.setup(opt, model)
 
-loss, back = Flux.pullback(m -> Flux.mse(m(s, a, t), signal), model)
+# Episode batch is fixed data: do not AD through transfer_to_gpu / DesignSpace (mixed CPU/GPU sensitivities → CUDA KernelError).
+loss, back = Flux.pullback(
+    m -> Flux.mse(
+        m(@ignore_derivatives(s), @ignore_derivatives(a), @ignore_derivatives(t)),
+        @ignore_derivatives(signal),
+    ),
+    model,
+)
 gs = back(one(loss))[1]
 opt_state, model = Optimisers.update(opt_state, model, gs)
 
